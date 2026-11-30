@@ -3,9 +3,9 @@
  * Copyright (C) 2026 Denis Iurev <denis.yuriev@icloud.com>
  *
  * AES-GCM for MIPS32r2, little-endian or big-endian.
- * CTR is aes_mips_ctr_crypt. GHASH is 16 KiB when L1 D is at least
- * 32 KiB, and 8 KiB otherwise. Both tables stay in the module:
- * init picks one, the self-test runs both. The two passes stay apart.
+ * CTR is aes_mips_ctr_crypt. GHASH table size is chosen once, at
+ * register, by a one-second race of the 8 KiB and 16 KiB multipliers.
+ * The self-test still runs both sizes.
  */
 
 #include <crypto/aead.h>
@@ -15,12 +15,13 @@
 #include <linux/align.h>
 #include <linux/gfp.h>
 #include <linux/highmem.h>
+#include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/printk.h>
 #include <linux/scatterlist.h>
 #include <linux/string.h>
-#include <asm/cpu-info.h>
 
 #include "aes-ctr-walk.h"
 #include "aes-mips.h"
@@ -29,24 +30,87 @@
 int __init gcm_aes_mips_register(void);
 void gcm_aes_mips_unregister(void);
 
-/* Set in gcm_aes_mips_register from the L1 D size. 8 KiB is order 1, 16 is 2. */
+/* Chosen once at register from a one-second GHASH race. 8 KiB is order 1. */
 static unsigned int tab_kib;
 static unsigned int tab_order;
 
+static u64 ghash_kib_bytes(unsigned int kib, const void *tab, u8 *src,
+			   unsigned int nblocks, u32 acc[4])
+{
+	ktime_t t0 = ktime_get();
+	u64 us = 0;
+	unsigned long iters = 0;
+
+	do {
+		if (kib == 16)
+			ghash_mips_mul_16k_blocks(acc, tab, src, nblocks);
+		else
+			ghash_mips_mul_8k_blocks(acc, tab, src, nblocks);
+		iters++;
+		us = ktime_us_delta(ktime_get(), t0);
+	} while (us < 500000);
+
+	u64 bytes;
+
+	if (!us)
+		return 0;
+	bytes = (u64)iters * nblocks * 16 * 1000000ULL;
+	do_div(bytes, us);
+	return bytes;
+}
+
+/* One second total: half a second on each table. The faster size is kept. */
 static void ghash_tab_select(void)
 {
-	const struct cache_desc *d = &boot_cpu_data.dcache;
-	unsigned long l1d = (unsigned long)d->sets * d->ways * d->linesz;
+	u8 zero[AES_BLOCK_SIZE] __aligned(4) = {};
+	u8 h[AES_BLOCK_SIZE] __aligned(4);
+	u8 *src;
+	void *tab8, *tab16;
+	struct crypto_aes_ctx aes;
+	u32 acc[4] = {};
+	u64 b8 = 0, b16 = 0;
+	unsigned int nblocks = 256;
+	int err;
 
-	if (!l1d || l1d < 32 * 1024) {
+	tab_kib = 16;
+	tab_order = 2;
+
+	src = (u8 *)__get_free_pages(GFP_KERNEL, 0);
+	tab8 = (void *)__get_free_pages(GFP_KERNEL, 1);
+	tab16 = (void *)__get_free_pages(GFP_KERNEL, 2);
+	if (!src || !tab8 || !tab16)
+		goto out;
+
+	err = aes_mips_setkey(&aes, zero, AES_BLOCK_SIZE);
+	if (err)
+		goto out;
+	aes_mips_encrypt(&aes, h, zero);
+	memzero_explicit(&aes, sizeof(aes));
+	memset(src, 0x5a, PAGE_SIZE);
+
+	err = ghash_tab_init(tab8, h, 2);
+	if (!err)
+		b8 = ghash_kib_bytes(8, tab8, src, nblocks, acc);
+	memset(acc, 0, sizeof(acc));
+	err = ghash_tab_init(tab16, h, 4);
+	if (!err)
+		b16 = ghash_kib_bytes(16, tab16, src, nblocks, acc);
+	memzero_explicit(h, sizeof(h));
+
+	if (b8 > b16) {
 		tab_kib = 8;
 		tab_order = 1;
-	} else {
-		tab_kib = 16;
-		tab_order = 2;
 	}
-	pr_info("gcm-aes-mips: L1D %lu KiB, GHASH table %u KiB\n",
-		l1d >> 10, tab_kib);
+
+out:
+	if (src)
+		free_page((unsigned long)src);
+	if (tab8)
+		free_pages((unsigned long)tab8, 1);
+	if (tab16)
+		free_pages((unsigned long)tab16, 2);
+	pr_info("gcm-aes-mips: GHASH 8 KiB %llu B/s, 16 KiB %llu B/s, using %u KiB\n",
+		b8, b16, tab_kib);
 }
 
 struct gcm_mips_ctx {
@@ -404,8 +468,8 @@ static int gcm_selftest(void)
 {
 	int err;
 
-	if (!IS_ALIGNED((unsigned long)ghash_xda_le, 512)) {
-		pr_err("gcm-aes-mips: xda table is not 512-aligned\n");
+	if (!IS_ALIGNED((unsigned long)ghash_xda_mem, 512)) {
+		pr_err("gcm-aes-mips: xda_mem table is not 512-aligned\n");
 		return -EINVAL;
 	}
 

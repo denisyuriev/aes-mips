@@ -49,14 +49,23 @@
  * reduce: the last half of the leaf. reload 0 uses v1 as it stands;
  * 1..3 move s1..s3; 4..6 load a0+4/8/12.
  */
-.macro mul8k_half reload fold
+/*
+ * keep is 1 when the upper half stays in v1. next, when not 0, is the
+ * offset of the following word: that load replaces the dead shift of a
+ * high half. hold is 1 when the last xor is the caller's delay slot.
+ */
+.macro mul8k_half reload, fold, keep=1, next=0, hold=0
 	.if \reload == 1
-	move	v1, s1
+	ins	a2, s1, 4, 8
+	srl	v1, s1, 8
 	.elseif \reload == 2
-	move	v1, s2
+	ins	a2, s2, 4, 8
+	srl	v1, s2, 8
 	.elseif \reload == 3
-	move	v1, s3
-	.elseif \reload == 4
+	ins	a2, s3, 4, 8
+	srl	v1, s3, 8
+	.else
+	.if \reload == 4
 	lw	v1, 4(a0)
 	.elseif \reload == 5
 	lw	v1, 8(a0)
@@ -65,21 +74,26 @@
 	.endif
 	ins	a2, v1, 4, 8
 	srl	v1, v1, 8
+	.endif
 	ins	a3, v1, 4, 8
+	.if \next
+	lw	v1, \next(a0)
+	.elseif \keep
 	srl	v1, v1, 8
+	.endif
 	srl	t5, t0, 16
+	ins	t5, t1, 16, 16
 	lw	t6, 4096(a2)
+	srl	t0, t1, 16
 	lw	t7, 0(a3)
 	lw	t8, 4100(a2)
 	lw	t9, 4(a3)
 	xor	t6, t6, t7
 	lw	t7, 4104(a2)
-	ins	t5, t1, 16, 16
 	xor	t8, t8, t9
 	lw	t9, 8(a3)
 	xor	t7, t7, t9
 	lw	t9, 4108(a2)
-	srl	t0, t1, 16
 	ins	t0, t2, 16, 16
 	srl	t1, t2, 16
 	lw	t2, 12(a3)
@@ -91,7 +105,9 @@
 	xor	s2, t1, t7
 	xor	s1, t0, t8
 	xor	s0, t5, t6
+	.if \hold == 0
 	xor	s3, t3, t9
+	.endif
 	.else
 	xor	t2, t1, t7
 	xor	t1, t0, t8
@@ -104,9 +120,9 @@
 .endm
 
 /* First half: the accumulator is the two rows. Leaves red in t4. */
-.macro mul8k_open
-	ins	a2, v1, 4, 8
-	srl	v1, v1, 8
+.macro mul8k_open src=v1
+	ins	a2, \src, 4, 8
+	srl	v1, \src, 8
 	ins	a3, v1, 4, 8
 	srl	v1, v1, 8
 	lw	t0, 4096(a2)
@@ -133,17 +149,17 @@
 	.globl	ghash_mips_mul_8k
 	.ent	ghash_mips_mul_8k
 ghash_mips_mul_8k:
+	lw	v1, 0(a0)
 	move	a2, a1
 	move	a3, a1
-	lw	v1, 0(a0)
 	mul8k_open
-	mul8k_half 0, 0
-	mul8k_half 4, 0
-	mul8k_half 0, 0
-	mul8k_half 5, 0
-	mul8k_half 0, 0
-	mul8k_half 6, 0
-	mul8k_half 0, 2
+	mul8k_half 0, 0, 0, 4
+	mul8k_half 0, 0, 1
+	mul8k_half 0, 0, 0, 8
+	mul8k_half 0, 0, 1
+	mul8k_half 0, 0, 0, 12
+	mul8k_half 0, 0, 1
+	mul8k_half 0, 2, 0
 	sw	t0, 0(a0)
 	sw	t1, 4(a0)
 	sw	t2, 8(a0)
@@ -181,19 +197,18 @@ ghash_mips_mul_8k_blocks:
 	xor	s2, s2, t5
 	xor	s1, s1, t6
 	xor	s0, s0, t7
-	move	v1, s0
 	pref	0, 16(s4)
-	mul8k_open
-	mul8k_half 0, 0
+	mul8k_open s0
+	mul8k_half 0, 0, 0
 	mul8k_half 1, 0
-	mul8k_half 0, 0
+	mul8k_half 0, 0, 0
 	mul8k_half 2, 0
-	mul8k_half 0, 0
+	mul8k_half 0, 0, 0
 	mul8k_half 3, 0
-	mul8k_half 0, 1
+	mul8k_half 0, 1, 0, 0, 1
 	addiu	s4, s4, 16
 	bne	s4, s5, 1b
-	nop
+	xor	s3, t3, t9
 
 	sw	s0, 0(a0)
 	sw	s1, 4(a0)

@@ -13,7 +13,7 @@
  * replaces bits 4..11, which is tab + (byte << 4). Plane and column
  * offsets stay in the load immediate.
  *
- * x^32 is arithmetic, not ghash_xda_le. With d = r0 still live:
+ * x^32 is arithmetic, not ghash_xda_mem. With d = r0 still live:
  *   n2 = r3 ^ (d << 31) ^ (d << 30) ^ (d << 25)
  *   n3 = d ^ (d >> 1) ^ (d >> 2) ^ (d >> 7)
  * n2 and n3 are written into registers the pointers do not use, and
@@ -39,7 +39,7 @@
  * Later words XOR into dest (acc itself, or s0-s3 on the last
  * blocks fold). Clobbers t7, t8, t9, v1.
  */
-.macro col_xor acc, p3, p2, p1, p0, into, dest
+.macro col_xor acc, p3, p2, p1, p0, into, dest, hold=0
 	lw	t7, \p3(a1)
 	lw	t8, \p2(a2)
 	lw	t9, \p1(a3)
@@ -50,7 +50,9 @@
 	xor	\acc, t7, t9
 	.else
 	xor	t7, t7, t9
+	.if \hold == 0
 	xor	\dest, \acc, t7
+	.endif
 	.endif
 .endm
 
@@ -85,12 +87,12 @@
 	.endif
 .endm
 
-.macro rows_fold c0, c1, c2, c3, into, dst
+.macro rows_fold c0, c1, c2, c3, into, dst, hold=0
 	.if \dst
 	col_xor	\c0, 12288, 8192, 4096, 0, \into, s0
 	col_xor	\c1, 12292, 8196, 4100, 4, \into, s1
 	col_xor	\c2, 12296, 8200, 4104, 8, \into, s2
-	col_xor	\c3, 12300, 8204, 4108, 12, \into, s3
+	col_xor	\c3, 12300, 8204, 4108, 12, \into, s3, \hold
 	.else
 	col_xor	\c0, 12288, 8192, 4096, 0, \into, \c0
 	col_xor	\c1, 12292, 8196, 4100, 4, \into, \c1
@@ -126,7 +128,7 @@
  * the instruction after the load. The blocks path never loads.
  * into_s is 1 when the last fold writes s0-s3.
  */
-.macro mul16k_run src_s, into_s
+.macro mul16k_run src_s, into_s, hold=0
 	.if \src_s
 	word_ins s0
 	.else
@@ -148,7 +150,7 @@
 	load_word \src_s, 12
 	x32_arith t2, t1, t3, t2
 	word_ins_src \src_s, s3
-	rows_fold v0, t0, t3, t2, 0, \into_s
+	rows_fold v0, t0, t3, t2, 0, \into_s, \hold
 .endm
 
 	.text
@@ -212,10 +214,10 @@ NESTED(ghash_mips_mul_16k_blocks, 32, ra)
 	xor	s1, s1, t8
 	xor	s0, s0, t7
 	pref	0, 16(s4)
-	mul16k_run 1, 1
+	mul16k_run 1, 1, 1
 	addiu	s4, s4, 16
 	bne	s4, s5, 1b
-	nop
+	xor	s3, t2, t7
 
 	sw	s0, 0(a0)
 	sw	s1, 4(a0)

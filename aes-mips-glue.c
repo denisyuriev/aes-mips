@@ -852,8 +852,8 @@ void __exit ccm_aes_mips_unregister(void);
 #endif
 
 #ifdef TOOLCHAIN_SUPPORTS_DSP
-extern u32 aes_mips_round_entry[12];
-extern u32 aes_mips_round_entry_dsp[12];
+extern u32 aes_mips_round_entry[24];
+extern u32 aes_mips_round_entry_dsp[24];
 #endif
 
 static int __init aes_mips_mod_init(void)
@@ -861,19 +861,18 @@ static int __init aes_mips_mod_init(void)
 	int err;
 
 	aes_mips_be_tables();
+#ifdef TOOLCHAIN_SUPPORTS_DSP
+	/*
+	 * DSP is the only body checked on this CPU. A failed vector refuses
+	 * the load; the scalar body is not tried afterwards.
+	 */
+	if (cpu_has_dsp)
+		memcpy(aes_mips_round_entry, aes_mips_round_entry_dsp,
+		       sizeof(aes_mips_round_entry));
+#endif
 	err = aes_mips_selftest();
 	if (err)
 		return err;
-
-#ifdef TOOLCHAIN_SUPPORTS_DSP
-	if (cpu_has_dsp) {
-		memcpy(aes_mips_round_entry, aes_mips_round_entry_dsp,
-		       sizeof(aes_mips_round_entry));
-		err = aes_mips_selftest();
-		if (err)
-			return err;
-	}
-#endif
 
 	err = crypto_register_alg(&aes_mips_alg);
 	if (err)

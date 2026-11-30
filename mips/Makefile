@@ -6,14 +6,18 @@
 
 ifneq ($(KERNELRELEASE),)
 
-clean-files := aes-mips-core.o mul8k.o mul16k.o \
-	.aes-mips-core.o.cmd .mul8k.o.cmd .mul16k.o.cmd
+clean-files := aes-mips-core.o aes-mips-rounds.o \
+	mul8k.o mul16k.o \
+	.aes-mips-core.o.cmd .aes-mips-rounds.o.cmd \
+	.mul8k.o.cmd .mul16k.o.cmd
 
 else
 
 .PHONY: clean
 clean:
-	rm -f aes-mips-core.o mul8k.o mul16k.o \
-		.aes-mips-core.o.cmd .mul8k.o.cmd .mul16k.o.cmd
+	rm -f aes-mips-core.o aes-mips-rounds.o \
+		mul8k.o mul16k.o \
+		.aes-mips-core.o.cmd .aes-mips-rounds.o.cmd \
+		.mul8k.o.cmd .mul16k.o.cmd
 
 endif

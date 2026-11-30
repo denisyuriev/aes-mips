@@ -21,7 +21,7 @@ Registers:
 
 AES rounds use Gladman T-tables in assembly; little-endian (`mipsel/`) and big-endian (`mips/`) builds are included.
 
-GHASH uses a 16 KiB table when L1 D is at least 32 KiB, otherwise 8 KiB (chosen at load time).
+GHASH table size is chosen once at load by a one-second race of the 8 KiB and 16 KiB multipliers. If that allocation fails, the module keeps 16 KiB.
 
 A small last-round AES tweak for DSPr1 (`LBUX`) when the ASE is present on the CPU.
 
@@ -55,7 +55,7 @@ This repository is an external feed. The package appears in `make menuconfig` on
 
 `generic` — the kernel’s default software AES;
 `aes-mips` — this module.
-Three runs, median.
+ECB, CBC, CTR and CCM: three runs, median. GCM: six runs, median. OpenVPN: three runs, median.
 
 ### `tcrypt` (MB/s)
 
@@ -78,19 +78,19 @@ Encryption. ECB/CBC — 1424-byte blocks; CTR/GCM/CCM — 1420-byte blocks.
 </tr>
 </thead>
 <tbody>
-<tr><td>AES-128-ECB</td><td align="right">15.1</td><td align="right">21.2</td><td align="right">+41%</td><td align="right">11.9</td><td align="right">20.5</td><td align="right">+72%</td></tr>
-<tr><td>AES-192-ECB</td><td align="right">12.8</td><td align="right">17.8</td><td align="right">+40%</td><td align="right">10.2</td><td align="right">17.2</td><td align="right">+69%</td></tr>
-<tr><td>AES-256-ECB</td><td align="right">11.1</td><td align="right">15.3</td><td align="right">+38%</td><td align="right">8.9</td><td align="right">14.9</td><td align="right">+67%</td></tr>
-<tr><td>AES-128-CBC</td><td align="right">13.0</td><td align="right">21.1</td><td align="right">+62%</td><td align="right">10.3</td><td align="right">20.4</td><td align="right">+97%</td></tr>
-<tr><td>AES-192-CBC</td><td align="right">11.2</td><td align="right">17.6</td><td align="right">+57%</td><td align="right">9.0</td><td align="right">17.2</td><td align="right">+91%</td></tr>
-<tr><td>AES-256-CBC</td><td align="right">9.9</td><td align="right">15.2</td><td align="right">+53%</td><td align="right">8.0</td><td align="right">14.8</td><td align="right">+85%</td></tr>
-<tr><td>AES-128-CTR</td><td align="right">13.6</td><td align="right">24.9</td><td align="right">+84%</td><td align="right">10.8</td><td align="right">24.2</td><td align="right">+123%</td></tr>
-<tr><td>AES-192-CTR</td><td align="right">11.6</td><td align="right">20.3</td><td align="right">+74%</td><td align="right">9.4</td><td align="right">19.8</td><td align="right">+111%</td></tr>
-<tr><td>AES-256-CTR</td><td align="right">10.2</td><td align="right">17.1</td><td align="right">+67%</td><td align="right">8.3</td><td align="right">16.7</td><td align="right">+102%</td></tr>
-<tr><td>AES-128-GCM</td><td align="right">7.3</td><td align="right">17.4</td><td align="right">+138%</td><td align="right">6.9</td><td align="right">15.5</td><td align="right">+125%</td></tr>
-<tr><td>AES-192-GCM</td><td align="right">6.7</td><td align="right">15.0</td><td align="right">+123%</td><td align="right">6.3</td><td align="right">13.7</td><td align="right">+120%</td></tr>
-<tr><td>AES-256-GCM</td><td align="right">6.2</td><td align="right">13.2</td><td align="right">+112%</td><td align="right">5.7</td><td align="right">12.1</td><td align="right">+110%</td></tr>
-<tr><td>AES-128-CCM (<code>rfc4309</code>)</td><td align="right">6.5</td><td align="right">11.0</td><td align="right">+69%</td><td align="right">5.3</td><td align="right">10.6</td><td align="right">+98%</td></tr>
+<tr><td>AES-128-ECB</td><td align="right">15.2</td><td align="right">21.5</td><td align="right">+41%</td><td align="right">11.9</td><td align="right">20.9</td><td align="right">+76%</td></tr>
+<tr><td>AES-192-ECB</td><td align="right">12.8</td><td align="right">17.9</td><td align="right">+40%</td><td align="right">10.2</td><td align="right">17.6</td><td align="right">+72%</td></tr>
+<tr><td>AES-256-ECB</td><td align="right">11.1</td><td align="right">15.4</td><td align="right">+39%</td><td align="right">8.9</td><td align="right">15.1</td><td align="right">+70%</td></tr>
+<tr><td>AES-128-CBC</td><td align="right">13.0</td><td align="right">21.3</td><td align="right">+64%</td><td align="right">10.3</td><td align="right">20.7</td><td align="right">+100%</td></tr>
+<tr><td>AES-192-CBC</td><td align="right">11.2</td><td align="right">17.8</td><td align="right">+59%</td><td align="right">9.0</td><td align="right">17.4</td><td align="right">+94%</td></tr>
+<tr><td>AES-256-CBC</td><td align="right">9.9</td><td align="right">15.3</td><td align="right">+55%</td><td align="right">8.0</td><td align="right">15.0</td><td align="right">+87%</td></tr>
+<tr><td>AES-128-CTR</td><td align="right">13.6</td><td align="right">25.1</td><td align="right">+84%</td><td align="right">10.8</td><td align="right">24.3</td><td align="right">+124%</td></tr>
+<tr><td>AES-192-CTR</td><td align="right">11.7</td><td align="right">20.4</td><td align="right">+75%</td><td align="right">9.4</td><td align="right">19.8</td><td align="right">+112%</td></tr>
+<tr><td>AES-256-CTR</td><td align="right">10.2</td><td align="right">17.2</td><td align="right">+68%</td><td align="right">8.3</td><td align="right">16.8</td><td align="right">+102%</td></tr>
+<tr><td>AES-128-GCM</td><td align="right">7.4</td><td align="right">17.7</td><td align="right">+139%</td><td align="right">6.9</td><td align="right">15.4</td><td align="right">+123%</td></tr>
+<tr><td>AES-192-GCM</td><td align="right">6.8</td><td align="right">15.2</td><td align="right">+125%</td><td align="right">6.3</td><td align="right">13.6</td><td align="right">+117%</td></tr>
+<tr><td>AES-256-GCM</td><td align="right">6.3</td><td align="right">13.3</td><td align="right">+113%</td><td align="right">5.8</td><td align="right">11.9</td><td align="right">+106%</td></tr>
+<tr><td>AES-128-CCM (<code>rfc4309</code>)</td><td align="right">6.5</td><td align="right">11.1</td><td align="right">+70%</td><td align="right">5.4</td><td align="right">10.6</td><td align="right">+97%</td></tr>
 </tbody>
 </table>
 
@@ -121,7 +121,7 @@ iperf3 TCP, three 10-second runs, Mbit/s.
 </tr>
 </thead>
 <tbody>
-<tr><td>reverse</td><td align="right">42.0</td><td align="right">72.4</td><td align="right">+72%</td><td align="right">38.8</td><td align="right">58.3</td><td align="right">+50%</td></tr>
-<tr><td>send</td><td align="right">35.1</td><td align="right">57.2</td><td align="right">+63%</td><td align="right">25.2</td><td align="right">31.2</td><td align="right">+24%</td></tr>
+<tr><td>reverse</td><td align="right">42.5</td><td align="right">76.4</td><td align="right">+80%</td><td align="right">39.3</td><td align="right">58.9</td><td align="right">+50%</td></tr>
+<tr><td>send</td><td align="right">33.4</td><td align="right">54.3</td><td align="right">+63%</td><td align="right">25.5</td><td align="right">35.8</td><td align="right">+40%</td></tr>
 </tbody>
 </table>

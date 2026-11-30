@@ -9,7 +9,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=aes-mips
-PKG_VERSION:=2026.11.25
+PKG_VERSION:=2026.11.30
 PKG_RELEASE:=1
 
 PKG_LICENSE:=GPL-2.0-only
@@ -20,8 +20,7 @@ include $(INCLUDE_DIR)/package.mk
 define KernelPackage/crypto-aes-mips
   SUBMENU:=Cryptographic API modules
   TITLE:=AES for MIPS32r2
-  DEPENDS:=@(mips||mipsel) \
-	@(CPU_TYPE="4kec"||CPU_TYPE="24kc"||CPU_TYPE="34kc"||CPU_TYPE="74kc"||CPU_TYPE="1004kc"||CPU_TYPE="mips32r2") \
+  DEPENDS:=@(CPU_TYPE="4kec"||CPU_TYPE="24kc"||CPU_TYPE="34kc"||CPU_TYPE="74kc"||CPU_TYPE="1004kc"||CPU_TYPE="mips32r2") \
 	+kmod-crypto-manager \
 	+AES_MIPS_GCM:kmod-crypto-aead \
 	+AES_MIPS_CCM:kmod-crypto-aead

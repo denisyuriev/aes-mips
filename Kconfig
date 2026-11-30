@@ -20,8 +20,10 @@ config CRYPTO_AES_MIPS32R2
 	  CBC-MAC. The cipher calls the ECB loop for one block, so that
 	  loop is always built.
 
-	  GHASH uses 16 KiB when L1 D is at least 32 KiB, and 8 KiB
-	  otherwise. Those tables are built only with GCM.
+	  GHASH table size is chosen at registration by a one-second
+	  race of the 8 KiB and 16 KiB multipliers. If that allocation
+	  fails, the module keeps 16 KiB. Those tables are built only
+	  with GCM.
 
 if CRYPTO_AES_MIPS32R2
 

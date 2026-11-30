@@ -38,7 +38,7 @@
  * place. A wrap of s7 carries into words 2, 1, 0 and rebuilds s4-s6.
  * Byte 15 is bits 7:0 of s7, so a run of 256 blocks changes only that
  * byte and CTR skips the first two rounds. The fast loop is a copy
- * per key length and enters at a label (.Le192, .Le128 or .Le128_r2)
+ * per key length and enters at a label (aes_mips_e192, aes_mips_e128 or aes_mips_e128_r2)
  * with bal. One indirect jump per run selects the copy. s8 is the IV
  * pointer on the slow path and round-key byte 15 on that run; the
  * pointer is saved.
@@ -50,6 +50,7 @@
 
 #include <asm/asm.h>
 #include <asm/regdef.h>
+#include "aes-mips-mac.S"
 
 .equ	FRAMESZ, 72
 .equ	OFF_RA, 36
@@ -93,380 +94,16 @@
 	addiu	sp, sp, FRAMESZ
 	.endm
 
-	/* One T-table column: dst = T0[w0.b0] ^ T1[w1.b1] ^ T2[w2.b2] ^ T3[w3.b3] ^ k. Byte 0 is bits 31:24. */
-	.macro	tcol dst, w0, w1, w2, w3, koff
-	srl	$1, \w0, 24
-	ins	t0, $1, 2, 8
-	srl	$1, \w1, 16
-	ins	t1, $1, 2, 8
-	srl	$1, \w2, 8
-	ins	t2, $1, 2, 8
-	ins	t3, \w3, 2, 8
-	lw	\dst, 0(t0)
-	lw	v0, 1024(t1)
-	lw	$1, 2048(t2)
-	lw	v1, 3072(t3)
-	xor	\dst, \dst, v0
-	lw	v0, \koff(t4)
-	xor	\dst, \dst, $1
-	xor	\dst, \dst, v1
-	xor	\dst, \dst, v0
-	.endm
-
-	/*
-	 * Last-round column: one S-box byte per input word, then the key.
-	 * S[w0.b0] lands in bits 31:24 so sw matches memory order. w3's
-	 * low byte is AES byte 3 and needs no shift.
-	 */
-	.macro	lcol dst, w0, w1, w2, w3, koff, boff
-	srl	$1, \w0, 24
-	ins	t0, $1, 2, 8
-	srl	$1, \w1, 16
-	ins	t1, $1, 2, 8
-	srl	$1, \w2, 8
-	ins	t2, $1, 2, 8
-	ins	t3, \w3, 2, 8
-	lbu	v1, \boff(t0)
-	lbu	$1, \boff(t1)
-	lbu	v0, \boff(t2)
-	lbu	\dst, \boff(t3)
-	ins	\dst, v0, 8, 8
-	lw	v0, \koff(t4)
-	ins	\dst, $1, 16, 8
-	ins	\dst, v1, 24, 8
-	xor	\dst, \dst, v0
-	.endm
-
-	.macro	enc_round i0, i1, i2, i3, o0, o1, o2, o3, r
-	tcol	\o0, \i0, \i1, \i2, \i3, 16*\r+16
-	tcol	\o1, \i1, \i2, \i3, \i0, 16*\r+20
-	tcol	\o2, \i2, \i3, \i0, \i1, 16*\r+24
-	tcol	\o3, \i3, \i0, \i1, \i2, 16*\r+28
-	.endm
-
-	.macro	dec_round i0, i1, i2, i3, o0, o1, o2, o3, r
-	tcol	\o0, \i0, \i3, \i2, \i1, 16*\r+16
-	tcol	\o1, \i1, \i0, \i3, \i2, 16*\r+20
-	tcol	\o2, \i2, \i1, \i0, \i3, 16*\r+24
-	tcol	\o3, \i3, \i2, \i1, \i0, 16*\r+28
-	.endm
-
-	.macro	enc_last i0, i1, i2, i3, o0, o1, o2, o3
-	lcol	\o0, \i0, \i1, \i2, \i3, 224, 1
-	lcol	\o1, \i1, \i2, \i3, \i0, 228, 1
-	lcol	\o2, \i2, \i3, \i0, \i1, 232, 1
-	lcol	\o3, \i3, \i0, \i1, \i2, 236, 1
-	.endm
-
-	.macro	dec_last i0, i1, i2, i3, o0, o1, o2, o3
-	lcol	\o0, \i0, \i3, \i2, \i1, 224, 4096
-	lcol	\o1, \i1, \i0, \i3, \i2, 228, 4096
-	lcol	\o2, \i2, \i1, \i0, \i3, 232, 4096
-	lcol	\o3, \i3, \i2, \i1, \i0, 236, 4096
-	.endm
-
-	.macro	load_addr reg, sym
-	lui	\reg, %hi(\sym)
-	addiu	\reg, \reg, %lo(\sym)
-	.endm
-
-	.macro	load_tables sym
-	load_addr t0, \sym
-	move	t1, t0
-	move	t2, t0
-	move	t3, t0
-	.endm
-
-	/*
-	 * a0 = ctx on entry. Leaves a0 = schedule (ctx + koff), t4 = key cursor,
-	 * t9 = round entry for the key length. fast, when not 0, is the byte
-	 * offset of the AES-256 word of a second triple (the CTR loop or the
-	 * CBC-MAC loop). The word for this key length is stored at OFF_FAST(sp).
-	 *
-	 * slot is 0 for encryption and 12 for decryption. Twelve words at
-	 * aes_mips_round_entry: six round entries, three CTR loop entries,
-	 * three CBC-MAC loop entries. A mode that is not built stores 0.
-	 * init copies the DSP table over this one when the CPU has DSP r1.
-	 */
-	.macro	pick_entry koff, slot, fast=0
-	lw	v0, 480(a0)
-	addiu	a0, a0, \koff
-	lui	t9, %hi(aes_mips_round_entry)
-	addiu	t9, t9, %lo(aes_mips_round_entry)
-	sltiu	v1, v0, 17
-	bnez	v1, 101f
-	sltiu	v1, v0, 25
-	bnez	v1, 102f
-	nop
-	.if	\fast
-	lw	v1, \fast+0(t9)
-	sw	v1, OFF_FAST(sp)
-	.endif
-	lw	t9, \slot+0(t9)
-	b	103f
-	move	t4, a0
-102:
-	.if	\fast
-	lw	v1, \fast+4(t9)
-	sw	v1, OFF_FAST(sp)
-	.endif
-	lw	t9, \slot+4(t9)
-	b	103f
-	addiu	t4, a0, -32
-101:
-	.if	\fast
-	lw	v1, \fast+8(t9)
-	sw	v1, OFF_FAST(sp)
-	.endif
-	lw	t9, \slot+8(t9)
-	addiu	t4, a0, -64
-103:
-	.endm
-
-	.macro	load_round0_key
-	lw	s4, 0(a0)
-	lw	s5, 4(a0)
-	lw	s6, 8(a0)
-	lw	s7, 12(a0)
-	.endm
-
-	/* s0-s2 = block ^ round key 0 (s4-s6); s3 is left for the jalr slot */
-	.macro	load_whiten base
-	lw	s0, 0(\base)
-	lw	s1, 4(\base)
-	lw	s2, 8(\base)
-	lw	s3, 12(\base)
-	xor	s0, s0, s4
-	xor	s1, s1, s5
-	xor	s2, s2, s6
-	.endm
-
-	.macro	store_block base
-	sw	s0, 0(\base)
-	sw	s1, 4(\base)
-	sw	s2, 8(\base)
-	sw	s3, 12(\base)
-	.endm
-
-	/* s0-s3 ^= 16 bytes at \off(\base) */
-	.macro	xor_mem base, off
-	lw	v0, \off+0(\base)
-	lw	v1, \off+4(\base)
-	lw	$1, \off+8(\base)
-	xor	s0, s0, v0
-	lw	v0, \off+12(\base)
-	xor	s1, s1, v1
-	xor	s2, s2, $1
-	xor	s3, s3, v0
-	.endm
-
-	/* tcol, but the round-key word is already in a register. Byte 0 is bits 31:24. */
-	.macro	tcol_rk dst, w0, w1, w2, w3, rk
-	srl	$1, \w0, 24
-	ins	t0, $1, 2, 8
-	srl	$1, \w1, 16
-	ins	t1, $1, 2, 8
-	srl	$1, \w2, 8
-	ins	t2, $1, 2, 8
-	ins	t3, \w3, 2, 8
-	lw	\dst, 0(t0)
-	lw	v0, 1024(t1)
-	lw	$1, 2048(t2)
-	lw	v1, 3072(t3)
-	xor	\dst, \dst, v0
-	xor	\dst, \dst, $1
-	xor	\dst, \dst, v1
-	xor	\dst, \dst, \rk
-	.endm
-
-	/* Column 0 of round 1 without T3[byte 15]: that term changes per block. */
-	.macro	tcol3 dst, w0, w1, w2, rk
-	srl	$1, \w0, 24
-	ins	t0, $1, 2, 8
-	srl	$1, \w1, 16
-	ins	t1, $1, 2, 8
-	srl	$1, \w2, 8
-	ins	t2, $1, 2, 8
-	lw	\dst, 0(t0)
-	lw	v0, 1024(t1)
-	lw	v1, 2048(t2)
-	xor	\dst, \dst, v0
-	xor	\dst, \dst, v1
-	xor	\dst, \dst, \rk
-	.endm
-
-	/*
-	 * Last-round column. Byte 0 stays in the T-table and is packed
-	 * into bits 31:24. Bytes 1..3 are lbux; S[byte 3] lands in bits 7:0.
-	 */
-	.macro	lcol_dsp dst, w0, w1, w2, w3, koff, boff, sbox
-	srl	$1, \w0, 24
-	ins	t0, $1, 2, 8
-	ext	$1, \w1, 16, 8
-	ext	v0, \w2, 8, 8
-	andi	v1, \w3, 0xff
-	lbux	\dst, v1(\sbox)
-	lbux	v0, v0(\sbox)
-	lbux	$1, $1(\sbox)
-	lbu	v1, \boff(t0)
-	ins	\dst, v0, 8, 8
-	lw	v0, \koff(t4)
-	ins	\dst, $1, 16, 8
-	ins	\dst, v1, 24, 8
-	xor	\dst, \dst, v0
-	.endm
-
-	.text
-	.set	push
-	.set	noreorder
-	.set	noat
-	.set	mips32r2
-
-	.align	5
-aes_enc_rounds:
-.Le256:
-	enc_round s0, s1, s2, s3, t5, t6, t7, t8, 0
-	enc_round t5, t6, t7, t8, s0, s1, s2, s3, 1
-.Le192:
-	enc_round s0, s1, s2, s3, t5, t6, t7, t8, 2
-	enc_round t5, t6, t7, t8, s0, s1, s2, s3, 3
-.Le128:
-	enc_round s0, s1, s2, s3, t5, t6, t7, t8, 4
-	enc_round t5, t6, t7, t8, s0, s1, s2, s3, 5
-.Le128_r2:
-	enc_round s0, s1, s2, s3, t5, t6, t7, t8, 6
-	enc_round t5, t6, t7, t8, s0, s1, s2, s3, 7
-	enc_round s0, s1, s2, s3, t5, t6, t7, t8, 8
-	enc_round t5, t6, t7, t8, s0, s1, s2, s3, 9
-	enc_round s0, s1, s2, s3, t5, t6, t7, t8, 10
-	enc_round t5, t6, t7, t8, s0, s1, s2, s3, 11
-	enc_round s0, s1, s2, s3, t5, t6, t7, t8, 12
-	enc_last t5, t6, t7, t8, s0, s1, s2, s3
-	jr	ra
-	nop
-
-	.align	5
-aes_dec_rounds:
-.Ld256:
-	dec_round s0, s1, s2, s3, t5, t6, t7, t8, 0
-	dec_round t5, t6, t7, t8, s0, s1, s2, s3, 1
-.Ld192:
-	dec_round s0, s1, s2, s3, t5, t6, t7, t8, 2
-	dec_round t5, t6, t7, t8, s0, s1, s2, s3, 3
-.Ld128:
-	dec_round s0, s1, s2, s3, t5, t6, t7, t8, 4
-	dec_round t5, t6, t7, t8, s0, s1, s2, s3, 5
-	dec_round s0, s1, s2, s3, t5, t6, t7, t8, 6
-	dec_round t5, t6, t7, t8, s0, s1, s2, s3, 7
-	dec_round s0, s1, s2, s3, t5, t6, t7, t8, 8
-	dec_round t5, t6, t7, t8, s0, s1, s2, s3, 9
-	dec_round s0, s1, s2, s3, t5, t6, t7, t8, 10
-	dec_round t5, t6, t7, t8, s0, s1, s2, s3, 11
-	dec_round s0, s1, s2, s3, t5, t6, t7, t8, 12
-	dec_last t5, t6, t7, t8, s0, s1, s2, s3
-	jr	ra
-	nop
-
-#ifdef TOOLCHAIN_SUPPORTS_DSP
-	.set	push
-	.set	dsp
-
-	.align	5
-aes_enc_rounds_dsp:
-.Le256d:
-	enc_round s0, s1, s2, s3, t5, t6, t7, t8, 0
-	enc_round t5, t6, t7, t8, s0, s1, s2, s3, 1
-.Le192d:
-	enc_round s0, s1, s2, s3, t5, t6, t7, t8, 2
-	enc_round t5, t6, t7, t8, s0, s1, s2, s3, 3
-.Le128d:
-	enc_round s0, s1, s2, s3, t5, t6, t7, t8, 4
-	enc_round t5, t6, t7, t8, s0, s1, s2, s3, 5
-.Le128d_r2:
-	enc_round s0, s1, s2, s3, t5, t6, t7, t8, 6
-	enc_round t5, t6, t7, t8, s0, s1, s2, s3, 7
-	enc_round s0, s1, s2, s3, t5, t6, t7, t8, 8
-	enc_round t5, t6, t7, t8, s0, s1, s2, s3, 9
-	enc_round s0, s1, s2, s3, t5, t6, t7, t8, 10
-	enc_round t5, t6, t7, t8, s0, s1, s2, s3, 11
-	enc_round s0, s1, s2, s3, t5, t6, t7, t8, 12
-	lui	s3, %hi(crypto_aes_sbox)
-	addiu	s3, s3, %lo(crypto_aes_sbox)
-	lcol_dsp s0, t5, t6, t7, t8, 224, 1, s3
-	lcol_dsp s1, t6, t7, t8, t5, 228, 1, s3
-	lcol_dsp s2, t7, t8, t5, t6, 232, 1, s3
-	srl	$1, t8, 24
-	ins	t0, $1, 2, 8
-	move	t8, s3
-	ext	$1, t5, 16, 8
-	ext	v0, t6, 8, 8
-	andi	v1, t7, 0xff
-	lbux	s3, v1(t8)
-	lbux	v0, v0(t8)
-	lbux	$1, $1(t8)
-	lbu	v1, 1(t0)
-	ins	s3, v0, 8, 8
-	lw	v0, 236(t4)
-	ins	s3, $1, 16, 8
-	ins	s3, v1, 24, 8
-	xor	s3, s3, v0
-	jr	ra
-	nop
-
-	.align	5
-aes_dec_rounds_dsp:
-.Ld256d:
-	dec_round s0, s1, s2, s3, t5, t6, t7, t8, 0
-	dec_round t5, t6, t7, t8, s0, s1, s2, s3, 1
-.Ld192d:
-	dec_round s0, s1, s2, s3, t5, t6, t7, t8, 2
-	dec_round t5, t6, t7, t8, s0, s1, s2, s3, 3
-.Ld128d:
-	dec_round s0, s1, s2, s3, t5, t6, t7, t8, 4
-	dec_round t5, t6, t7, t8, s0, s1, s2, s3, 5
-	dec_round s0, s1, s2, s3, t5, t6, t7, t8, 6
-	dec_round t5, t6, t7, t8, s0, s1, s2, s3, 7
-	dec_round s0, s1, s2, s3, t5, t6, t7, t8, 8
-	dec_round t5, t6, t7, t8, s0, s1, s2, s3, 9
-	dec_round s0, s1, s2, s3, t5, t6, t7, t8, 10
-	dec_round t5, t6, t7, t8, s0, s1, s2, s3, 11
-	dec_round s0, s1, s2, s3, t5, t6, t7, t8, 12
-	lui	s3, %hi(crypto_aes_inv_sbox)
-	addiu	s3, s3, %lo(crypto_aes_inv_sbox)
-	lcol_dsp s0, t5, t8, t7, t6, 224, 4096, s3
-	lcol_dsp s1, t6, t5, t8, t7, 228, 4096, s3
-	lcol_dsp s2, t7, t6, t5, t8, 232, 4096, s3
-	srl	$1, t8, 24
-	ins	t0, $1, 2, 8
-	move	t8, s3
-	ext	$1, t7, 16, 8
-	ext	v0, t6, 8, 8
-	andi	v1, t5, 0xff
-	lbux	s3, v1(t8)
-	lbux	v0, v0(t8)
-	lbux	$1, $1(t8)
-	lbu	v1, 4096(t0)
-	ins	s3, v0, 8, 8
-	lw	v0, 236(t4)
-	ins	s3, $1, 16, 8
-	ins	s3, v1, 24, 8
-	xor	s3, s3, v0
-	jr	ra
-	nop
-
-	.set	pop
-#endif
-
 	.data
 	.align	2
 	.globl	aes_mips_round_entry
 aes_mips_round_entry:
-	.word	.Le256
-	.word	.Le192
-	.word	.Le128
-	.word	.Ld256
-	.word	.Ld192
-	.word	.Ld128
+	.word	aes_mips_e256
+	.word	aes_mips_e192
+	.word	aes_mips_e128
+	.word	aes_mips_d256
+	.word	aes_mips_d192
+	.word	aes_mips_d128
 #ifdef AES_MIPS_CTR_ASM
 	.word	.Lctr_fast256
 	.word	.Lctr_fast192
@@ -485,15 +122,36 @@ aes_mips_round_entry:
 	.word	0
 	.word	0
 #endif
+	.word	.Lecb_enc256
+	.word	.Lecb_enc192
+	.word	.Lecb_enc128
+	.word	.Lecb_dec256
+	.word	.Lecb_dec192
+	.word	.Lecb_dec128
+#ifdef AES_MIPS_CBC
+	.word	.Lcbc_enc256
+	.word	.Lcbc_enc192
+	.word	.Lcbc_enc128
+	.word	.Lcbc_dec256
+	.word	.Lcbc_dec192
+	.word	.Lcbc_dec128
+#else
+	.word	0
+	.word	0
+	.word	0
+	.word	0
+	.word	0
+	.word	0
+#endif
 #ifdef TOOLCHAIN_SUPPORTS_DSP
 	.globl	aes_mips_round_entry_dsp
 aes_mips_round_entry_dsp:
-	.word	.Le256d
-	.word	.Le192d
-	.word	.Le128d
-	.word	.Ld256d
-	.word	.Ld192d
-	.word	.Ld128d
+	.word	aes_mips_e256d
+	.word	aes_mips_e192d
+	.word	aes_mips_e128d
+	.word	aes_mips_d256d
+	.word	aes_mips_d192d
+	.word	aes_mips_d128d
 #ifdef AES_MIPS_CTR_ASM
 	.word	.Lctr_fast256d
 	.word	.Lctr_fast192d
@@ -512,8 +170,33 @@ aes_mips_round_entry_dsp:
 	.word	0
 	.word	0
 #endif
+	.word	.Lecb_enc256d
+	.word	.Lecb_enc192d
+	.word	.Lecb_enc128d
+	.word	.Lecb_dec256d
+	.word	.Lecb_dec192d
+	.word	.Lecb_dec128d
+#ifdef AES_MIPS_CBC
+	.word	.Lcbc_enc256d
+	.word	.Lcbc_enc192d
+	.word	.Lcbc_enc128d
+	.word	.Lcbc_dec256d
+	.word	.Lcbc_dec192d
+	.word	.Lcbc_dec128d
+#else
+	.word	0
+	.word	0
+	.word	0
+	.word	0
+	.word	0
+	.word	0
+#endif
 #endif
 	.text
+	.set	push
+	.set	noreorder
+	.set	noat
+	.set	mips32r2
 
 	/*
 	 * Next source line, hint 4 (load_streamed, way 0). For a 16-byte
@@ -532,16 +215,36 @@ aes_mips_round_entry_dsp:
 	pref	4, -32(a2)
 	.endm
 
+	/* Multi-block ECB. One block stays on jalr. back is the epilogue. */
+	.macro	ecb_bal target, back
+.Lel_\@:
+	pref_fwd
+	load_whiten a2
+	bal	\target
+	xor	s3, s3, s7
+	store_block a1
+	addiu	a2, a2, 16
+	bne	a2, a3, .Lel_\@
+	addiu	a1, a1, 16
+	b	\back
+	nop
+	.endm
+
 	.align	5
 NESTED(aes_mips_ecb_encrypt, FRAMESZ, ra)
 	save_frame
 	beqz	a3, .Lecb_enc_out
-	nop
-	pick_entry 0, 0
+	lw	v0, 480(a0)
+	pick_entry 0, 0, 48, 1
 	load_round0_key
 	load_tables aes_mips_ft_tab
 	sll	a3, a3, 4
 	addu	a3, a2, a3
+	addiu	v0, a2, 16
+	beq	v0, a3, .Lecb_enc_loop
+	lw	v0, OFF_FAST(sp)
+	jr	v0
+	nop
 .Lecb_enc_loop:
 	pref_fwd
 	load_whiten a2
@@ -551,6 +254,22 @@ NESTED(aes_mips_ecb_encrypt, FRAMESZ, ra)
 	addiu	a2, a2, 16
 	bne	a2, a3, .Lecb_enc_loop
 	addiu	a1, a1, 16
+	b	.Lecb_enc_out
+	nop
+.Lecb_enc256:
+	ecb_bal aes_mips_e256, .Lecb_enc_out
+.Lecb_enc192:
+	ecb_bal aes_mips_e192, .Lecb_enc_out
+.Lecb_enc128:
+	ecb_bal aes_mips_e128, .Lecb_enc_out
+#ifdef TOOLCHAIN_SUPPORTS_DSP
+.Lecb_enc256d:
+	ecb_bal aes_mips_e256d, .Lecb_enc_out
+.Lecb_enc192d:
+	ecb_bal aes_mips_e192d, .Lecb_enc_out
+.Lecb_enc128d:
+	ecb_bal aes_mips_e128d, .Lecb_enc_out
+#endif
 .Lecb_enc_out:
 	restore_frame
 END(aes_mips_ecb_encrypt)
@@ -559,12 +278,17 @@ END(aes_mips_ecb_encrypt)
 NESTED(aes_mips_ecb_decrypt, FRAMESZ, ra)
 	save_frame
 	beqz	a3, .Lecb_dec_out
-	nop
-	pick_entry 240, 12
+	lw	v0, 480(a0)
+	pick_entry 240, 12, 60, 1
 	load_round0_key
 	load_tables aes_mips_it_tab
 	sll	a3, a3, 4
 	addu	a3, a2, a3
+	addiu	v0, a2, 16
+	beq	v0, a3, .Lecb_dec_loop
+	lw	v0, OFF_FAST(sp)
+	jr	v0
+	nop
 .Lecb_dec_loop:
 	pref_fwd
 	load_whiten a2
@@ -574,11 +298,59 @@ NESTED(aes_mips_ecb_decrypt, FRAMESZ, ra)
 	addiu	a2, a2, 16
 	bne	a2, a3, .Lecb_dec_loop
 	addiu	a1, a1, 16
+	b	.Lecb_dec_out
+	nop
+.Lecb_dec256:
+	ecb_bal aes_mips_d256, .Lecb_dec_out
+.Lecb_dec192:
+	ecb_bal aes_mips_d192, .Lecb_dec_out
+.Lecb_dec128:
+	ecb_bal aes_mips_d128, .Lecb_dec_out
+#ifdef TOOLCHAIN_SUPPORTS_DSP
+.Lecb_dec256d:
+	ecb_bal aes_mips_d256d, .Lecb_dec_out
+.Lecb_dec192d:
+	ecb_bal aes_mips_d192d, .Lecb_dec_out
+.Lecb_dec128d:
+	ecb_bal aes_mips_d128d, .Lecb_dec_out
+#endif
 .Lecb_dec_out:
 	restore_frame
 END(aes_mips_ecb_decrypt)
 
 #ifdef AES_MIPS_CBC
+	.macro	cbc_enc_bal target
+.Lce_\@:
+	pref_fwd
+	xor_mem	a2, 0
+	xor	s0, s0, s4
+	xor	s1, s1, s5
+	xor	s2, s2, s6
+	bal	\target
+	xor	s3, s3, s7
+	store_block a1
+	addiu	a2, a2, 16
+	bne	a2, a3, .Lce_\@
+	addiu	a1, a1, 16
+	b	.Lcbc_enc_iv
+	nop
+	.endm
+
+	.macro	cbc_dec_bal target
+.Lcd_\@:
+	pref_back
+	load_whiten a2
+	bal	\target
+	xor	s3, s3, s7
+	xor_mem	a2, -16
+	store_block a1
+	addiu	a2, a2, -16
+	bne	a2, a3, .Lcd_\@
+	addiu	a1, a1, -16
+	b	.Lcbc_dec_first
+	nop
+	.endm
+
 	/*
 	 * The IV is loaded into s0-s3 below. After the first block the
 	 * chain is the previous ciphertext, still in those registers.
@@ -588,7 +360,7 @@ NESTED(aes_mips_cbc_encrypt, FRAMESZ, ra)
 	save_frame
 	beqz	a3, .Lcbc_enc_out
 	lw	s8, FRAMESZ+16(sp)
-	pick_entry 0, 0
+	pick_entry 0, 0, 72
 	load_round0_key
 	load_tables aes_mips_ft_tab
 	sll	a3, a3, 4
@@ -597,6 +369,11 @@ NESTED(aes_mips_cbc_encrypt, FRAMESZ, ra)
 	lw	s1, 4(s8)
 	lw	s2, 8(s8)
 	lw	s3, 12(s8)
+	addiu	v0, a2, 16
+	beq	v0, a3, .Lcbc_enc_loop
+	lw	v0, OFF_FAST(sp)
+	jr	v0
+	nop
 .Lcbc_enc_loop:
 	pref_fwd
 	xor_mem	a2, 0
@@ -609,6 +386,23 @@ NESTED(aes_mips_cbc_encrypt, FRAMESZ, ra)
 	addiu	a2, a2, 16
 	bne	a2, a3, .Lcbc_enc_loop
 	addiu	a1, a1, 16
+	b	.Lcbc_enc_iv
+	nop
+.Lcbc_enc256:
+	cbc_enc_bal aes_mips_e256
+.Lcbc_enc192:
+	cbc_enc_bal aes_mips_e192
+.Lcbc_enc128:
+	cbc_enc_bal aes_mips_e128
+#ifdef TOOLCHAIN_SUPPORTS_DSP
+.Lcbc_enc256d:
+	cbc_enc_bal aes_mips_e256d
+.Lcbc_enc192d:
+	cbc_enc_bal aes_mips_e192d
+.Lcbc_enc128d:
+	cbc_enc_bal aes_mips_e128d
+#endif
+.Lcbc_enc_iv:
 	store_block s8
 .Lcbc_enc_out:
 	restore_frame
@@ -618,12 +412,13 @@ END(aes_mips_cbc_encrypt)
 #ifdef AES_MIPS_CCM
 	/*
 	 * One copy per key length. bal is predicted; the indirect jump that
-	 * picks the copy runs once per call. The bne slot stays empty: filling
-	 * it would move the source pointer or the prefetch address.
+	 * picks the copy runs once per call. The bne slot prefetches the line
+	 * the next iteration would have prefetched at its top. The exit takes
+	 * one hint 4 past the buffer; hint 4 does not fault.
 	 */
 	.macro	mac_loop target
-.Lml_\@:
 	pref_fwd
+.Lml_\@:
 	xor_mem	a2, 0
 	xor	s0, s0, s4
 	xor	s1, s1, s5
@@ -632,9 +427,9 @@ END(aes_mips_cbc_encrypt)
 	xor	s3, s3, s7
 	addiu	a2, a2, 16
 	bne	a2, a3, .Lml_\@
-	nop
+	pref_fwd
 	b	.Lcbc_mac_store
-	nop
+	sw	s0, 0(s8)
 	.endm
 
 	/* Same chain as CBC encrypt. Ciphertext is not stored. */
@@ -648,29 +443,30 @@ NESTED(aes_mips_cbc_mac, FRAMESZ, ra)
 	load_tables aes_mips_ft_tab
 	sll	a3, a3, 4
 	addu	a3, a2, a3
+	lw	v0, OFF_FAST(sp)
 	lw	s0, 0(s8)
 	lw	s1, 4(s8)
 	lw	s2, 8(s8)
-	lw	s3, 12(s8)
-	lw	v0, OFF_FAST(sp)
 	jr	v0
-	nop
+	lw	s3, 12(s8)
 .Lmac256:
-	mac_loop .Le256
+	mac_loop aes_mips_e256
 .Lmac192:
-	mac_loop .Le192
+	mac_loop aes_mips_e192
 .Lmac128:
-	mac_loop .Le128
+	mac_loop aes_mips_e128
 #ifdef TOOLCHAIN_SUPPORTS_DSP
 .Lmac256d:
-	mac_loop .Le256d
+	mac_loop aes_mips_e256d
 .Lmac192d:
-	mac_loop .Le192d
+	mac_loop aes_mips_e192d
 .Lmac128d:
-	mac_loop .Le128d
+	mac_loop aes_mips_e128d
 #endif
 .Lcbc_mac_store:
-	store_block s8
+	sw	s1, 4(s8)
+	sw	s2, 8(s8)
+	sw	s3, 12(s8)
 .Lcbc_mac_out:
 	restore_frame
 END(aes_mips_cbc_mac)
@@ -689,7 +485,7 @@ NESTED(aes_mips_cbc_decrypt, FRAMESZ, ra)
 	save_frame
 	beqz	a3, .Lcbc_dec_out
 	lw	s8, FRAMESZ+16(sp)
-	pick_entry 240, 12
+	pick_entry 240, 12, 84
 	load_round0_key
 	load_tables aes_mips_it_tab
 	addiu	a3, a3, -1
@@ -707,16 +503,23 @@ NESTED(aes_mips_cbc_decrypt, FRAMESZ, ra)
 	sw	v0, OFF_CL+8(sp)
 	beq	a2, a3, .Lcbc_dec_first
 	sw	v1, OFF_CL+12(sp)
-.Lcbc_dec_loop:
-	pref_back
-	load_whiten a2
-	jalr	t9
-	xor	s3, s3, s7
-	xor_mem	a2, -16
-	store_block a1
-	addiu	a2, a2, -16
-	bne	a2, a3, .Lcbc_dec_loop
-	addiu	a1, a1, -16
+	lw	v0, OFF_FAST(sp)
+	jr	v0
+	nop
+.Lcbc_dec256:
+	cbc_dec_bal aes_mips_d256
+.Lcbc_dec192:
+	cbc_dec_bal aes_mips_d192
+.Lcbc_dec128:
+	cbc_dec_bal aes_mips_d128
+#ifdef TOOLCHAIN_SUPPORTS_DSP
+.Lcbc_dec256d:
+	cbc_dec_bal aes_mips_d256d
+.Lcbc_dec192d:
+	cbc_dec_bal aes_mips_d192d
+.Lcbc_dec128d:
+	cbc_dec_bal aes_mips_d128d
+#endif
 .Lcbc_dec_first:
 	load_whiten a2
 	jalr	t9
@@ -746,15 +549,17 @@ END(aes_mips_cbc_decrypt)
 	 * Byte 15 is bits 7:0 of s7. It is the only counter byte that
 	 * changes inside a run of 256 blocks, so rounds 1 and 2 collapse to
 	 * one T3 lookup and four more. The run enters a per-key copy of the
-	 * loop and that copy branches to the label two rounds in (.Le192,
-	 * .Le128 or .Le128_r2). Fewer than two blocks left in the request or
+	 * loop and that copy branches to the label two rounds in (aes_mips_e192,
+	 * aes_mips_e128 or aes_mips_e128_r2). Fewer than two blocks left in the request or
 	 * in the run stay on the full entry, jalr t9. Across that run
 	 * a0/s4-s6/s8 hold X0/Z0-Z2/K; the schedule, the whitened words, the
 	 * IV pointer and the loop entry sit in the frame. Z3 is loaded per
 	 * block.
 	 */
-	.macro	ctr_carry sreg, koff
+	.macro	ctr_carry sreg, koff, loaded=0
+	.if	\loaded == 0
 	lw	v1, \koff(a0)
+	.endif
 	xor	v0, \sreg, v1
 	addiu	v0, v0, 1
 	xor	\sreg, v0, v1
@@ -777,12 +582,12 @@ END(aes_mips_cbc_decrypt)
 
 	.macro	ctr_fast target
 .Lcf_\@:
-	pref_fwd
-	lw	t8, OFF_Z3(sp)
 	andi	v0, s7, 0xff
 	xor	v0, v0, s8
 	ins	t3, v0, 2, 8
+	lw	t8, OFF_Z3(sp)
 	lw	v0, 3072(t3)
+	pref_fwd
 	xor	v0, v0, a0
 	srl	$1, v0, 24
 	ins	t0, $1, 2, 8
@@ -843,10 +648,9 @@ NESTED(aes_mips_ctr_crypt, FRAMESZ, ra)
 	andi	v0, s7, 0xff
 	xori	v0, v0, 0xff
 	bnez	v0, .Lprecompute
-	nop
+	lw	v1, 12(a0)
 .Lslow_one:
 	beq	a2, a3, .Lctr_finish
-	nop
 	lw	v0, 12(a0)
 	move	s0, s4
 	move	s1, s5
@@ -864,17 +668,16 @@ NESTED(aes_mips_ctr_crypt, FRAMESZ, ra)
 .Lctr_carry:
 	ctr_carry s6, 8
 	bnez	v0, .Lcarry_spill
-	nop
-	ctr_carry s5, 4
+	lw	v1, 4(a0)
+	ctr_carry s5, 4, 1
 	bnez	v0, .Lcarry_spill
-	nop
-	ctr_carry s4, 0
+	lw	v1, 0(a0)
+	ctr_carry s4, 0, 1
 .Lcarry_spill:
 	sw	s4, OFF_I0(sp)
 	sw	s5, OFF_I1(sp)
-	sw	s6, OFF_I2(sp)
 	b	.Lctr_dispatch
-	nop
+	sw	s6, OFF_I2(sp)
 
 	/*
 	 * i0-i2 are s4-s6, i3 is the whitened counter word 3. Y1-Y3 are
@@ -885,7 +688,6 @@ NESTED(aes_mips_ctr_crypt, FRAMESZ, ra)
 	 * the prologue, .Lcarry_spill and .Lfast_wrap keep them.
 	 */
 .Lprecompute:
-	lw	v1, 12(a0)
 	xor	s0, s7, v1
 	andi	s8, v1, 0xff
 	lw	s1, 20(a0)
@@ -944,25 +746,24 @@ NESTED(aes_mips_ctr_crypt, FRAMESZ, ra)
 	xor	t8, t8, v0
 	lw	v0, 44(a0)
 	xor	t8, t8, v1
+	lw	v1, OFF_FAST(sp)
 	xor	t8, t8, v0
 	sw	t8, OFF_Z3(sp)
+	jr	v1
 	move	a0, s1
-	lw	v0, OFF_FAST(sp)
-	jr	v0
-	nop
 .Lctr_fast256:
-	ctr_fast .Le192
+	ctr_fast aes_mips_e192
 .Lctr_fast192:
-	ctr_fast .Le128
+	ctr_fast aes_mips_e128
 .Lctr_fast128:
-	ctr_fast .Le128_r2
+	ctr_fast aes_mips_e128_r2
 #ifdef TOOLCHAIN_SUPPORTS_DSP
 .Lctr_fast256d:
-	ctr_fast .Le192d
+	ctr_fast aes_mips_e192d
 .Lctr_fast192d:
-	ctr_fast .Le128d
+	ctr_fast aes_mips_e128d
 .Lctr_fast128d:
-	ctr_fast .Le128d_r2
+	ctr_fast aes_mips_e128d_r2
 #endif
 .Lfast_wrap:
 	addiu	a1, a1, 16

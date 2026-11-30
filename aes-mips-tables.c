@@ -15,11 +15,6 @@
  * Copyright (C) 2026 Denis Iurev <denis.yuriev@icloud.com>
  *  (MIPS32r2 aes-mips packaging).
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
  * ---------------------------------------------------------------------------
  * Copyright (c) 2002, Dr Brian Gladman <brg@gladman.me.uk>, Worcester, UK.
  * All rights reserved.
@@ -53,16 +48,18 @@
 
 /*
  * Software AES for MIPS32r2. T-tables are the Gladman tables from
- * crypto/aes_generic.c. The little-endian round is mipsel/aes-mips-core.S,
- * the big-endian round is mips/aes-mips-core.S. The key schedule is
+ * crypto/aes_generic.c. The little-endian round is mipsel/aes-mips-rounds.S,
+ * the big-endian round is mips/aes-mips-rounds.S. The key schedule is
  * aes_expandkey() from lib/crypto. Symbols are aes_mips_* and are not
  * exported: aes_encrypt and aes_expandkey already belong to the kernel library.
  *
  * ft and it are aligned to 1024 so the round can plant a byte index with
  * ins. it has a fifth plane: the inverse S-box in byte 0 of each word, so
  * the last decryption round indexes it with the same pointers as the full
- * rounds. On big-endian, setkey reverses those words once so a native lw
- * has AES byte 0 in bits 31:24, matching a lw of the block.
+ * rounds. On big-endian, aes_mips_be_tables() reverses the planes once
+ * in aes_mips_mod_init, before the first setkey. setkey reverses the
+ * expanded key. A native lw then has AES byte 0 in bits 31:24, matching
+ * a lw of the block.
  */
 
 #include <crypto/aes.h>

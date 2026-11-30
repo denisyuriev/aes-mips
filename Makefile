@@ -44,8 +44,10 @@ aes-mips-$(CONFIG_CRYPTO_AES_MIPS_CCM) += aes-ccm-glue.o
 ifneq ($(filter y,$(CONFIG_CRYPTO_AES_MIPS_GCM) $(CONFIG_CRYPTO_AES_MIPS_CCM)),)
 aes-mips-y += aes-ctr-walk.o
 endif
-aes-mips-$(CONFIG_CPU_LITTLE_ENDIAN) += mipsel/aes-mips-core.o
-aes-mips-$(CONFIG_CPU_BIG_ENDIAN) += mips/aes-mips-core.o
+aes-mips-$(CONFIG_CPU_LITTLE_ENDIAN) += mipsel/aes-mips-rounds.o \
+	mipsel/aes-mips-core.o
+aes-mips-$(CONFIG_CPU_BIG_ENDIAN) += mips/aes-mips-rounds.o \
+	mips/aes-mips-core.o
 ifeq ($(CONFIG_CRYPTO_AES_MIPS_GCM),y)
 aes-mips-$(CONFIG_CPU_LITTLE_ENDIAN) += mipsel/mul8k.o mipsel/mul16k.o
 aes-mips-$(CONFIG_CPU_BIG_ENDIAN) += mips/mul8k.o mips/mul16k.o
